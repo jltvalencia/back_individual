@@ -4,6 +4,8 @@
   "main": "expo-router/entry",
   "dependencies": {
     "@expo/ui": "~58.1.0",
+    "@supabase/server": "^1.10.0",
+    "@supabase/supabase-js": "^2.120.0",
     "expo": "~58.1.1",
     "expo-constants": "~58.0.16",
     "expo-device": "~58.0.5",
