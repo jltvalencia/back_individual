@@ -1,5 +1,6 @@
 import { verifyAuth } from '@supabase/server/core';
 import { jsonResponse } from './http';
+import { UnauthorizedError } from '../modules/core/errors';
 
 export interface AuthenticatedUser {
   id: string;
@@ -45,4 +46,25 @@ export async function requireUser(
     token: auth.token ?? null,
     errorResponse: null,
   };
+}
+
+/**
+ * Variante que lanza UnauthorizedError para controladores protegidos con withErrorHandling.
+ */
+export async function authenticateRequest(request: Request): Promise<AuthenticatedUser> {
+  const { user, errorResponse } = await requireUser(request);
+  if (errorResponse || !user) {
+    throw new UnauthorizedError('Tu sesión expiró o no has iniciado sesión.');
+  }
+  return user;
+}
+
+/**
+ * PRIVACIDAD (capa 2 de 3): segunda barrera en el controlador.
+ * Verifica explícitamente que el recurso devuelto pertenezca al usuario autenticado.
+ */
+export function assertOwnership(ownerId: string, authenticatedUserId: string): void {
+  if (ownerId !== authenticatedUserId) {
+    throw new UnauthorizedError('No tienes permiso para operar sobre este recurso.', 'FORBIDDEN');
+  }
 }

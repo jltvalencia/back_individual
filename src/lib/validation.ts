@@ -4,6 +4,9 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const HEX_COLOR_REGEX = /^#[0-9A-Fa-f]{6}$/;
 
+export const PHOTO_MAX_BYTES = 2 * 1024 * 1024;
+export const ALLOWED_PHOTO_MIME_TYPES = ['image/jpeg', 'image/png'] as const;
+
 function firstErrorMessage(errors: FieldErrors, fallback = 'Datos inválidos.') {
   const keys = Object.keys(errors);
   return keys.length > 0 ? errors[keys[0]] : fallback;
@@ -194,6 +197,31 @@ export function validateClassPayload(
     sanitized.color = '#7C3AED';
   }
 
+  if (body.latitude !== undefined || body.longitude !== undefined) {
+    const latRaw = body.latitude;
+    const lngRaw = body.longitude;
+
+    if ((latRaw === null || latRaw === '' || latRaw === undefined) && (lngRaw === null || lngRaw === '' || lngRaw === undefined)) {
+      sanitized.latitude = null;
+      sanitized.longitude = null;
+    } else {
+      const lat = typeof latRaw === 'number' ? latRaw : Number(latRaw);
+      const lng = typeof lngRaw === 'number' ? lngRaw : Number(lngRaw);
+
+      if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+        errors.latitude = 'La latitud debe estar entre -90 y 90.';
+      } else {
+        sanitized.latitude = Number(lat.toFixed(6));
+      }
+
+      if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+        errors.longitude = 'La longitud debe estar entre -180 y 180.';
+      } else {
+        sanitized.longitude = Number(lng.toFixed(6));
+      }
+    }
+  }
+
   if (body.notification_id !== undefined) {
     if (body.notification_id === null || body.notification_id === '') {
       sanitized.notification_id = null;
@@ -279,6 +307,16 @@ export function validateTaskPayload(
     }
   }
 
+  if (body.photo_url !== undefined) {
+    if (body.photo_url === null || body.photo_url === '') {
+      sanitized.photo_url = null;
+    } else if (typeof body.photo_url === 'string' && body.photo_url.length <= 500) {
+      sanitized.photo_url = body.photo_url.trim();
+    } else {
+      errors.photo_url = 'La URL de la foto no es válida.';
+    }
+  }
+
   if (body.notification_id !== undefined) {
     if (body.notification_id === null || body.notification_id === '') {
       sanitized.notification_id = null;
@@ -298,6 +336,67 @@ export function validateTaskPayload(
   }
 
   return { valid: true as const, errors: {}, message: null, data: sanitized };
+}
+
+/**
+ * Detecta el tipo real de imagen leyendo los bytes de cabecera (magic bytes),
+ * evitando confiar solo en el nombre o MIME declarado por el cliente.
+ */
+export function detectImageMimeFromBytes(bytes: Uint8Array): 'image/jpeg' | 'image/png' | null {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  return null;
+}
+
+export function validatePhotoBytes(bytes: Uint8Array) {
+  if (bytes.byteLength === 0) {
+    return {
+      valid: false as const,
+      errors: { photo: 'El archivo de imagen está vacío.' },
+      message: 'El archivo de imagen está vacío.',
+      mimeType: null,
+    };
+  }
+
+  if (bytes.byteLength > PHOTO_MAX_BYTES) {
+    return {
+      valid: false as const,
+      errors: { photo: 'La foto no puede superar 2 MB.' },
+      message: 'La foto no puede superar 2 MB.',
+      mimeType: null,
+    };
+  }
+
+  const detectedMime = detectImageMimeFromBytes(bytes);
+  if (!detectedMime) {
+    return {
+      valid: false as const,
+      errors: { photo: 'Solo se aceptan fotos JPG o PNG.' },
+      message: 'Solo se aceptan fotos JPG o PNG.',
+      mimeType: null,
+    };
+  }
+
+  return {
+    valid: true as const,
+    errors: {},
+    message: null,
+    mimeType: detectedMime,
+  };
 }
 
 export function isValidUuid(value: unknown): value is string {

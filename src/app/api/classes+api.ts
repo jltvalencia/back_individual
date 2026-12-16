@@ -1,230 +1,127 @@
-import { supabase } from '../../lib/supabase';
-import { requireUser } from '../../lib/auth';
-import {
-  handleDatabaseError,
-  jsonResponse,
-  optionsResponse,
-  parseJsonBody,
-} from '../../lib/http';
-import {
-  isValidUuid,
-  timesOverlap,
-  timeToMinutes,
-  validateClassPayload,
-} from '../../lib/validation';
+import { assertOwnership, authenticateRequest } from '../../lib/auth';
+import { jsonResponse, optionsResponse, parseJsonBody } from '../../lib/http';
+import { isValidUuid, validateClassPayload } from '../../lib/validation';
+import { buildClassesService } from '../../modules/classes/container';
+import type { CreateClassInput, UpdateClassInput } from '../../modules/classes/types';
+import { withErrorHandling } from '../../modules/core/errorHandler';
+import { ValidationError } from '../../modules/core/errors';
 
 export function OPTIONS() {
   return optionsResponse();
 }
 
-async function checkClassOverlap(
-  userId: string,
-  dayOfWeek: number,
-  startTime: string,
-  endTime: string,
-  excludeClassId?: string
-) {
-  let query = supabase
-    .from('classes')
-    .select('id, subject, start_time, end_time')
-    .eq('user_id', userId)
-    .eq('day_of_week', dayOfWeek);
+// GET: Listar clases paginadas con búsqueda (?search=) y filtro por día (?day=)
+export const GET = withErrorHandling(async (request: Request) => {
+  const user = await authenticateRequest(request);
+  const { searchParams } = new URL(request.url);
 
-  if (excludeClassId) {
-    query = query.neq('id', excludeClassId);
+  const id = searchParams.get('id');
+  const service = buildClassesService();
+
+  if (id) {
+    if (!isValidUuid(id)) {
+      throw new ValidationError({ id: 'El identificador de la clase no es válido.' });
+    }
+    const item = await service.getById(user.id, id);
+    assertOwnership(item.user_id, user.id);
+    return jsonResponse({ ok: true, data: item });
   }
 
-  const { data, error } = await query;
-  if (error) return { conflict: null, error };
+  const search = searchParams.get('search') || undefined;
+  const dayRaw = searchParams.get('day');
+  const pageRaw = searchParams.get('page');
+  const pageSizeRaw = searchParams.get('pageSize') || searchParams.get('limit');
 
-  const conflict = (data || []).find((item) =>
-    timesOverlap(startTime, endTime, item.start_time, item.end_time)
-  );
-  return { conflict: conflict || null, error: null };
-}
+  const day = dayRaw ? Number(dayRaw) : undefined;
+  const page = pageRaw ? Number(pageRaw) : 1;
+  const pageSize = pageSizeRaw ? Number(pageSizeRaw) : 20;
 
-// GET: Obtener todas las clases del usuario autenticado
-export async function GET(request: Request) {
-  const { user, errorResponse } = await requireUser(request);
-  if (errorResponse || !user) return errorResponse!;
+  const paginated = await service.list(user.id, {
+    search,
+    day: Number.isInteger(day) && day! >= 1 && day! <= 7 ? day : undefined,
+    page: Number.isFinite(page) && page > 0 ? page : 1,
+    pageSize: Number.isFinite(pageSize) && pageSize > 0 ? pageSize : 20,
+  });
 
-  const { data, error } = await supabase
-    .from('classes')
-    .select('*')
-    .eq('user_id', user.id)
-    .order('start_time', { ascending: true });
-
-  if (error) return handleDatabaseError(error);
-
-  return jsonResponse({ ok: true, classes: data ?? [] });
-}
+  return jsonResponse({
+    ok: true,
+    classes: paginated.results,
+    count: paginated.count,
+    page: paginated.page,
+    pageSize: paginated.pageSize,
+    next: paginated.next,
+    previous: paginated.previous,
+    results: paginated.results,
+  });
+});
 
 // POST: Crear una nueva clase
-export async function POST(request: Request) {
-  const { user, errorResponse } = await requireUser(request);
-  if (errorResponse || !user) return errorResponse!;
+export const POST = withErrorHandling(async (request: Request) => {
+  const user = await authenticateRequest(request);
 
-  const { data: body, errorResponse: parseErr } = await parseJsonBody(request);
-  if (parseErr || !body) return parseErr!;
+  const { data: body, errorResponse } = await parseJsonBody(request);
+  if (errorResponse || !body) return errorResponse!;
 
   const validation = validateClassPayload(body, { partial: false });
   if (!validation.valid || !validation.data) {
-    return jsonResponse(
-      { ok: false, error: validation.message, errors: validation.errors },
-      400
-    );
+    throw new ValidationError(validation.errors, validation.message || undefined);
   }
 
-  const payload = validation.data as {
-    day_of_week: number;
-    start_time: string;
-    end_time: string;
-  };
-
-  const { conflict, error: overlapErr } = await checkClassOverlap(
+  const created = await buildClassesService().create(
     user.id,
-    payload.day_of_week,
-    payload.start_time,
-    payload.end_time
+    validation.data as CreateClassInput
   );
-  if (overlapErr) return handleDatabaseError(overlapErr);
+  return jsonResponse({ ok: true, data: created }, 201);
+});
 
-  if (conflict) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: `Este horario se cruza con "${conflict.subject}" (${conflict.start_time.slice(0, 5)} - ${conflict.end_time.slice(0, 5)}).`,
-        errors: {
-          start_time: 'El horario se cruza con otra clase registrada ese día.',
-        },
-      },
-      409
-    );
-  }
+async function handleUpdate(request: Request, partial: boolean) {
+  const user = await authenticateRequest(request);
 
-  const { data, error } = await supabase
-    .from('classes')
-    .insert([{ ...validation.data, user_id: user.id }])
-    .select()
-    .single();
-
-  if (error) return handleDatabaseError(error);
-
-  return jsonResponse({ ok: true, data }, 201);
-}
-
-// PUT: Actualizar una clase existente del usuario autenticado
-export async function PUT(request: Request) {
-  const { user, errorResponse } = await requireUser(request);
-  if (errorResponse || !user) return errorResponse!;
-
-  const { data: body, errorResponse: parseErr } = await parseJsonBody(request);
-  if (parseErr || !body) return parseErr!;
+  const { data: body, errorResponse } = await parseJsonBody(request);
+  if (errorResponse || !body) return errorResponse!;
 
   const id = body.id;
   const changes = body.changes;
 
   if (!isValidUuid(id)) {
-    return jsonResponse({ ok: false, error: 'El identificador de la clase no es válido.' }, 400);
+    throw new ValidationError({ id: 'El identificador de la clase no es válido.' });
   }
 
   if (!changes || typeof changes !== 'object' || Array.isArray(changes)) {
-    return jsonResponse({ ok: false, error: 'Debes enviar los cambios en un objeto válido.' }, 400);
+    throw new ValidationError({ changes: 'Debes enviar los cambios en un objeto válido.' });
   }
 
-  const validation = validateClassPayload(changes as Record<string, unknown>, { partial: true });
+  const validation = validateClassPayload(changes as Record<string, unknown>, { partial });
   if (!validation.valid || !validation.data) {
-    return jsonResponse(
-      { ok: false, error: validation.message, errors: validation.errors },
-      400
-    );
+    throw new ValidationError(validation.errors, validation.message || undefined);
   }
 
-  const { data: existing, error: fetchErr } = await supabase
-    .from('classes')
-    .select('*')
-    .eq('id', id)
-    .eq('user_id', user.id)
-    .maybeSingle();
+  const service = buildClassesService();
+  const existing = await service.getById(user.id, id);
+  assertOwnership(existing.user_id, user.id);
 
-  if (fetchErr) return handleDatabaseError(fetchErr);
-  if (!existing) {
-    return jsonResponse({ ok: false, error: 'Clase no encontrada.' }, 404);
-  }
-
-  const nextDay = (validation.data.day_of_week as number | undefined) ?? existing.day_of_week;
-  const nextStart = (validation.data.start_time as string | undefined) ?? existing.start_time;
-  const nextEnd = (validation.data.end_time as string | undefined) ?? existing.end_time;
-
-  if (timeToMinutes(nextEnd) <= timeToMinutes(nextStart)) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: 'La hora de fin debe ser posterior a la hora de inicio.',
-        errors: { end_time: 'La hora de fin debe ser posterior a la hora de inicio.' },
-      },
-      400
-    );
-  }
-
-  const { conflict, error: overlapErr } = await checkClassOverlap(
-    user.id,
-    nextDay,
-    nextStart,
-    nextEnd,
-    id
-  );
-  if (overlapErr) return handleDatabaseError(overlapErr);
-
-  if (conflict) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: `Este horario se cruza con "${conflict.subject}" (${conflict.start_time.slice(0, 5)} - ${conflict.end_time.slice(0, 5)}).`,
-        errors: {
-          start_time: 'El horario se cruza con otra clase registrada ese día.',
-        },
-      },
-      409
-    );
-  }
-
-  const { data, error } = await supabase
-    .from('classes')
-    .update(validation.data)
-    .eq('id', id)
-    .eq('user_id', user.id)
-    .select()
-    .single();
-
-  if (error) return handleDatabaseError(error);
-
-  return jsonResponse({ ok: true, data });
+  const updated = await service.update(user.id, id, validation.data as UpdateClassInput);
+  return jsonResponse({ ok: true, data: updated });
 }
 
-// DELETE: Eliminar una clase por id perteneciente al usuario autenticado
-export async function DELETE(request: Request) {
-  const { user, errorResponse } = await requireUser(request);
-  if (errorResponse || !user) return errorResponse!;
+// PUT / PATCH: Actualizar una clase existente del usuario autenticado
+export const PUT = withErrorHandling((request: Request) => handleUpdate(request, true));
+export const PATCH = withErrorHandling((request: Request) => handleUpdate(request, true));
 
+// DELETE: Eliminar una clase por id perteneciente al usuario autenticado
+export const DELETE = withErrorHandling(async (request: Request) => {
+  const user = await authenticateRequest(request);
   const { searchParams } = new URL(request.url);
   const id = searchParams.get('id');
 
   if (!isValidUuid(id)) {
-    return jsonResponse({ ok: false, error: 'Falta un id de clase válido.' }, 400);
+    throw new ValidationError({ id: 'Falta un id de clase válido.' });
   }
 
-  const { data, error } = await supabase
-    .from('classes')
-    .delete()
-    .eq('id', id)
-    .eq('user_id', user.id)
-    .select('id');
+  const service = buildClassesService();
+  const existing = await service.getById(user.id, id);
+  assertOwnership(existing.user_id, user.id);
 
-  if (error) return handleDatabaseError(error);
-  if (!data || data.length === 0) {
-    return jsonResponse({ ok: false, error: 'Clase no encontrada.' }, 404);
-  }
-
+  await service.delete(user.id, id);
   return jsonResponse({ ok: true });
-}
+});

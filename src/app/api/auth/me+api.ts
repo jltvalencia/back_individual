@@ -1,50 +1,30 @@
-import { requireUser } from '../../../lib/auth';
+import { authenticateRequest } from '../../../lib/auth';
 import { jsonResponse, optionsResponse, parseJsonBody } from '../../../lib/http';
-import { supabase } from '../../../lib/supabase';
 import { validateProfileUpdatePayload } from '../../../lib/validation';
+import { buildAuthService } from '../../../modules/auth/container';
+import { withErrorHandling } from '../../../modules/core/errorHandler';
+import { ValidationError } from '../../../modules/core/errors';
 
 export function OPTIONS() {
   return optionsResponse();
 }
 
-export async function GET(request: Request) {
-  const { user, errorResponse } = await requireUser(request);
-  if (errorResponse || !user) return errorResponse!;
-
+export const GET = withErrorHandling(async (request: Request) => {
+  const user = await authenticateRequest(request);
   return jsonResponse({ ok: true, user });
-}
+});
 
-export async function PATCH(request: Request) {
-  const { user, errorResponse } = await requireUser(request);
-  if (errorResponse || !user) return errorResponse!;
+export const PATCH = withErrorHandling(async (request: Request) => {
+  const user = await authenticateRequest(request);
 
-  const { data: body, errorResponse: parseErr } = await parseJsonBody(request);
-  if (parseErr || !body) return parseErr!;
+  const { data: body, errorResponse } = await parseJsonBody(request);
+  if (errorResponse || !body) return errorResponse!;
 
   const validation = validateProfileUpdatePayload(body);
   if (!validation.valid || !validation.data) {
-    return jsonResponse(
-      { ok: false, error: validation.message, errors: validation.errors },
-      400
-    );
+    throw new ValidationError(validation.errors, validation.message || undefined);
   }
 
-  const { name } = validation.data;
-  const { error } = await supabase.auth.admin.updateUserById(user.id, {
-    user_metadata: { name },
-  });
-
-  if (error) {
-    return jsonResponse({ ok: false, error: 'No se pudo actualizar el perfil.' }, 500);
-  }
-
-  await supabase
-    .from('profiles')
-    .upsert({ id: user.id, name, email: user.email, updated_at: new Date().toISOString() })
-    .then(() => null, () => null);
-
-  return jsonResponse({
-    ok: true,
-    user: { ...user, name },
-  });
-}
+  const updated = await buildAuthService().updateName(user.id, user.email, validation.data.name);
+  return jsonResponse({ ok: true, user: updated });
+});

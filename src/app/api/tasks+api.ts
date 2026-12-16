@@ -1,170 +1,126 @@
-import { supabase } from '../../lib/supabase';
-import { requireUser } from '../../lib/auth';
-import {
-  handleDatabaseError,
-  jsonResponse,
-  optionsResponse,
-  parseJsonBody,
-} from '../../lib/http';
+import { assertOwnership, authenticateRequest } from '../../lib/auth';
+import { jsonResponse, optionsResponse, parseJsonBody } from '../../lib/http';
 import { isValidUuid, validateTaskPayload } from '../../lib/validation';
+import { withErrorHandling } from '../../modules/core/errorHandler';
+import { ValidationError } from '../../modules/core/errors';
+import { buildTasksService } from '../../modules/tasks/container';
+import type { CreateTaskInput, UpdateTaskInput } from '../../modules/tasks/types';
 
 export function OPTIONS() {
   return optionsResponse();
 }
 
-async function verifyOwnedClass(userId: string, classId: string) {
-  const { data, error } = await supabase
-    .from('classes')
-    .select('id')
-    .eq('id', classId)
-    .eq('user_id', userId)
-    .maybeSingle();
+// GET: Listar tareas paginadas con búsqueda (?search=) y filtro (?status=pending|completed)
+export const GET = withErrorHandling(async (request: Request) => {
+  const user = await authenticateRequest(request);
+  const { searchParams } = new URL(request.url);
+  const service = buildTasksService();
 
-  if (error) return { valid: false, error };
-  return { valid: Boolean(data), error: null };
-}
+  const id = searchParams.get('id');
+  if (id) {
+    if (!isValidUuid(id)) {
+      throw new ValidationError({ id: 'El identificador de la tarea no es válido.' });
+    }
+    const item = await service.getById(user.id, id);
+    assertOwnership(item.user_id, user.id);
+    return jsonResponse({ ok: true, data: item });
+  }
 
-// GET: Obtener todas las tareas del usuario autenticado
-export async function GET(request: Request) {
-  const { user, errorResponse } = await requireUser(request);
-  if (errorResponse || !user) return errorResponse!;
+  const search = searchParams.get('search') || undefined;
+  const statusParam = searchParams.get('status');
+  const status =
+    statusParam === 'pending' || statusParam === 'completed' || statusParam === 'all'
+      ? statusParam
+      : 'all';
 
-  const { data, error } = await supabase
-    .from('tasks')
-    .select('*')
-    .eq('user_id', user.id)
-    .order('due_date', { ascending: true });
+  const pageRaw = searchParams.get('page');
+  const pageSizeRaw = searchParams.get('pageSize') || searchParams.get('limit');
+  const page = pageRaw ? Number(pageRaw) : 1;
+  const pageSize = pageSizeRaw ? Number(pageSizeRaw) : 20;
 
-  if (error) return handleDatabaseError(error);
+  const paginated = await service.list(user.id, {
+    search,
+    status,
+    page: Number.isFinite(page) && page > 0 ? page : 1,
+    pageSize: Number.isFinite(pageSize) && pageSize > 0 ? pageSize : 20,
+  });
 
-  return jsonResponse({ ok: true, tasks: data ?? [] });
-}
+  return jsonResponse({
+    ok: true,
+    tasks: paginated.results,
+    count: paginated.count,
+    page: paginated.page,
+    pageSize: paginated.pageSize,
+    next: paginated.next,
+    previous: paginated.previous,
+    results: paginated.results,
+  });
+});
 
 // POST: Crear una nueva tarea
-export async function POST(request: Request) {
-  const { user, errorResponse } = await requireUser(request);
-  if (errorResponse || !user) return errorResponse!;
+export const POST = withErrorHandling(async (request: Request) => {
+  const user = await authenticateRequest(request);
 
-  const { data: body, errorResponse: parseErr } = await parseJsonBody(request);
-  if (parseErr || !body) return parseErr!;
+  const { data: body, errorResponse } = await parseJsonBody(request);
+  if (errorResponse || !body) return errorResponse!;
 
   const validation = validateTaskPayload(body, { partial: false });
   if (!validation.valid || !validation.data) {
-    return jsonResponse(
-      { ok: false, error: validation.message, errors: validation.errors },
-      400
-    );
+    throw new ValidationError(validation.errors, validation.message || undefined);
   }
 
-  const classId = validation.data.class_id;
-  if (typeof classId === 'string') {
-    const { valid, error: classErr } = await verifyOwnedClass(user.id, classId);
-    if (classErr) return handleDatabaseError(classErr);
-    if (!valid) {
-      return jsonResponse(
-        {
-          ok: false,
-          error: 'La materia vinculada no existe o no pertenece a tu cuenta.',
-          errors: { class_id: 'Materia inválida.' },
-        },
-        400
-      );
-    }
-  }
+  const created = await buildTasksService().create(user.id, validation.data as CreateTaskInput);
+  return jsonResponse({ ok: true, data: created }, 201);
+});
 
-  const { data, error } = await supabase
-    .from('tasks')
-    .insert([{ ...validation.data, user_id: user.id }])
-    .select()
-    .single();
+async function handleUpdate(request: Request, partial: boolean) {
+  const user = await authenticateRequest(request);
 
-  if (error) return handleDatabaseError(error);
-
-  return jsonResponse({ ok: true, data }, 201);
-}
-
-// PUT: Actualizar una tarea existente del usuario autenticado
-export async function PUT(request: Request) {
-  const { user, errorResponse } = await requireUser(request);
-  if (errorResponse || !user) return errorResponse!;
-
-  const { data: body, errorResponse: parseErr } = await parseJsonBody(request);
-  if (parseErr || !body) return parseErr!;
+  const { data: body, errorResponse } = await parseJsonBody(request);
+  if (errorResponse || !body) return errorResponse!;
 
   const id = body.id;
   const changes = body.changes;
 
   if (!isValidUuid(id)) {
-    return jsonResponse({ ok: false, error: 'El identificador de la tarea no es válido.' }, 400);
+    throw new ValidationError({ id: 'El identificador de la tarea no es válido.' });
   }
 
   if (!changes || typeof changes !== 'object' || Array.isArray(changes)) {
-    return jsonResponse({ ok: false, error: 'Debes enviar los cambios en un objeto válido.' }, 400);
+    throw new ValidationError({ changes: 'Debes enviar los cambios en un objeto válido.' });
   }
 
-  const validation = validateTaskPayload(changes as Record<string, unknown>, { partial: true });
+  const validation = validateTaskPayload(changes as Record<string, unknown>, { partial });
   if (!validation.valid || !validation.data) {
-    return jsonResponse(
-      { ok: false, error: validation.message, errors: validation.errors },
-      400
-    );
+    throw new ValidationError(validation.errors, validation.message || undefined);
   }
 
-  const classId = validation.data.class_id;
-  if (typeof classId === 'string') {
-    const { valid, error: classErr } = await verifyOwnedClass(user.id, classId);
-    if (classErr) return handleDatabaseError(classErr);
-    if (!valid) {
-      return jsonResponse(
-        {
-          ok: false,
-          error: 'La materia vinculada no existe o no pertenece a tu cuenta.',
-          errors: { class_id: 'Materia inválida.' },
-        },
-        400
-      );
-    }
-  }
+  const service = buildTasksService();
+  const existing = await service.getById(user.id, id);
+  assertOwnership(existing.user_id, user.id);
 
-  const { data, error } = await supabase
-    .from('tasks')
-    .update(validation.data)
-    .eq('id', id)
-    .eq('user_id', user.id)
-    .select()
-    .maybeSingle();
-
-  if (error) return handleDatabaseError(error);
-  if (!data) {
-    return jsonResponse({ ok: false, error: 'Actividad no encontrada.' }, 404);
-  }
-
-  return jsonResponse({ ok: true, data });
+  const updated = await service.update(user.id, id, validation.data as UpdateTaskInput);
+  return jsonResponse({ ok: true, data: updated });
 }
 
-// DELETE: Eliminar una tarea por id perteneciente al usuario autenticado
-export async function DELETE(request: Request) {
-  const { user, errorResponse } = await requireUser(request);
-  if (errorResponse || !user) return errorResponse!;
+// PUT / PATCH: Actualizar una tarea existente
+export const PUT = withErrorHandling((request: Request) => handleUpdate(request, true));
+export const PATCH = withErrorHandling((request: Request) => handleUpdate(request, true));
 
+// DELETE: Eliminar una tarea por id perteneciente al usuario autenticado
+export const DELETE = withErrorHandling(async (request: Request) => {
+  const user = await authenticateRequest(request);
   const { searchParams } = new URL(request.url);
   const id = searchParams.get('id');
 
   if (!isValidUuid(id)) {
-    return jsonResponse({ ok: false, error: 'Falta un id de tarea válido.' }, 400);
+    throw new ValidationError({ id: 'Falta un id de tarea válido.' });
   }
 
-  const { data, error } = await supabase
-    .from('tasks')
-    .delete()
-    .eq('id', id)
-    .eq('user_id', user.id)
-    .select('id');
+  const service = buildTasksService();
+  const existing = await service.getById(user.id, id);
+  assertOwnership(existing.user_id, user.id);
 
-  if (error) return handleDatabaseError(error);
-  if (!data || data.length === 0) {
-    return jsonResponse({ ok: false, error: 'Actividad no encontrada.' }, 404);
-  }
-
+  await service.delete(user.id, id);
   return jsonResponse({ ok: true });
-}
+});
